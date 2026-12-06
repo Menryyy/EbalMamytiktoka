@@ -53,7 +53,7 @@ def rating_kb(tid: int) -> InlineKeyboardMarkup:
     aid = (db.execute("select author_id from tracks where id=?", (tid,)).fetchone() or [0])[0] or 0
     link = lambda t, p: InlineKeyboardButton(text=t, url=f"{APP_LINK}?startapp={p}")
     return InlineKeyboardMarkup(inline_keyboard=[btns[:5], btns[5:], [
-        link("⭐ Оценить", f"rate_{tid}"), link("👤 Музыкант", f"artist_{aid}"), link("➕ Плейлист", f"playlist_{tid}")]])
+        link("👤 Музыкант", f"artist_{aid}"), link("➕ Плейлист", f"playlist_{tid}")]])
 
 
 def conditions_kb() -> InlineKeyboardMarkup:
@@ -66,8 +66,9 @@ def conditions_kb() -> InlineKeyboardMarkup:
 
 UPLOAD_BTN = "🎵 Загрузить трек"
 CARD_BTN = "🎤 Карточка артиста"
+VIDEO_BTN = "🎬 Лирик-видео"
 main_kb = ReplyKeyboardMarkup(
-    keyboard=[[KeyboardButton(text=UPLOAD_BTN), KeyboardButton(text=CARD_BTN)]], resize_keyboard=True)
+    keyboard=[[KeyboardButton(text=UPLOAD_BTN), KeyboardButton(text=CARD_BTN)], [KeyboardButton(text=VIDEO_BTN)]], resize_keyboard=True)
 
 skip_kb = InlineKeyboardMarkup(inline_keyboard=[
     [InlineKeyboardButton(text="⏭ ПРОПУСТИТЬ", callback_data="skip")]])
@@ -77,7 +78,7 @@ def caption(tid: int) -> str:
     title, author = db.execute("select title, author from tracks where id=?", (tid,)).fetchone()
     avg, cnt = db.execute("select avg(score), count(*) from votes where track_id=?", (tid,)).fetchone()
     rating = f"⭐ {avg:.1f} ({cnt})" if cnt else "⭐ пока нет оценок"
-    return f"<b>🎵 {html.escape(title)}\n👤 {html.escape(author)}\n{rating}\n\nОцени трек от 1 до 10 👇</b>"
+    return f"<b>🎵 {html.escape(title)}\n👤 {html.escape(author)}\n{rating}</b>"
 
 
 async def missing_subs(user_id: int) -> list:
@@ -96,7 +97,8 @@ async def missing_subs(user_id: int) -> list:
 
 START_TEXT = (
     "🎧 <b>Привет! Добро пожаловать в «Новый звук».</b>\n\n"
-    "🎤 Пишешь музыку? Отправь мне трек, и слушатели оценят его от 1 до 10.\n\n"
+    "🎤 Пишешь музыку? Отправь мне трек, и слушатели оценят его от 1 до 10.\n"
+    "📎 Файлы (трек и видео) не больше <b>20 МБ</b>.\n\n"
     "⚠️ <b>Что нужно сделать перед отправкой:</b>\n\n"
     "1️⃣ Подписаться на <b>«Новый звук»</b>\n"
     "2️⃣ Подписаться на <b>канал-партнёр</b>\n\n"
@@ -118,7 +120,7 @@ async def on_check(cb: CallbackQuery):
     else:
         await cb.answer("Всё в порядке!")
         await cb.message.answer(
-            "🎉 <b>Условия выполнены!</b>\n\n🎵 Теперь отправь мне свой трек аудиофайлом.",
+            "🎉 <b>Условия выполнены!</b>\n\n🎵 Теперь отправь мне свой трек аудиофайлом (до 20 МБ).",
             parse_mode="HTML", reply_markup=main_kb,
         )
 
@@ -132,7 +134,7 @@ async def on_upload(m: Message):
             parse_mode="HTML", reply_markup=conditions_kb(),
         )
     else:
-        await m.answer("🎧 <b>Отправь мне свой трек аудиофайлом</b>", parse_mode="HTML", reply_markup=main_kb)
+        await m.answer("🎧 <b>Отправь мне свой трек аудиофайлом</b>\n📎 Максимальный размер: 20 МБ.", parse_mode="HTML", reply_markup=main_kb)
 
 
 @dp.message(F.audio)
@@ -146,6 +148,10 @@ async def on_audio(m: Message):
         )
         return
     a = m.audio
+    if (a.file_size or 0) > 20 * 1024 * 1024:
+        await m.answer("⚠️ <b>Файл слишком большой.</b>\nМаксимальный размер трека: <b>20 МБ</b>.\n"
+                       "Сожми mp3 (например, до 192 кбит/с) и отправь снова.", parse_mode="HTML")
+        return
     pending[m.from_user.id] = {
         "file_id": a.file_id,
         "filename": a.file_name or "track.mp3",
@@ -221,7 +227,7 @@ async def on_rate(cb: CallbackQuery):
     db.commit()
     try:
         await cb.message.edit_caption(caption=caption(tid), parse_mode="HTML", reply_markup=rating_kb(tid))
-    except TelegramBadRequest:
+    except Exception:
         pass
     await cb.answer(f"Твоя оценка: {score}")
 
@@ -253,6 +259,9 @@ CARD_STEPS = [
     ("ig", "🌐 <b>Instagram:</b> ссылка, если есть."),
 ]
 LINKS = {"tgk", "sc", "tiktok", "ym", "spotify", "vk", "ig"}
+db.execute("create table if not exists vids(id integer primary key autoincrement, track_id int, author_id int, file_id text, created int)")
+db.execute("create table if not exists vvotes(vid int, user_id int, score int, primary key(vid, user_id))")
+db.execute("create table if not exists vstate(user_id integer primary key, track_id int)")
 db.execute("create table if not exists cstate(user_id integer primary key, i int, d text)")
 db.commit()
 
@@ -317,16 +326,27 @@ async def card_next(msg, user, value=None):
                      parse_mode="HTML", reply_markup=main_kb)
 
 
+last_alert = 0
+
+
 @dp.errors()
 async def on_error(event):
-    print("Ошибка в обработчике:", repr(event.exception))
-    upd = event.update
-    target = upd.message or (upd.callback_query.message if upd.callback_query else None)
-    if target:
-        try:
-            await target.answer("⚠️ Ошибка: " + repr(event.exception)[:300])
-        except Exception:
-            pass
+    """Ошибки пишем в логи и в личку админам канала (не чаще раза в минуту), в каналы и чаты не отправляем."""
+    global last_alert
+    err = repr(event.exception)
+    print("Ошибка в обработчике:", err)
+    if "RetryAfter" in err or time.time() - last_alert < 60:
+        return True
+    last_alert = time.time()
+    try:
+        for a in await bot.get_chat_administrators(CHANNEL_ID):
+            if not a.user.is_bot:
+                try:
+                    await bot.send_message(a.user.id, "⚠️ Ошибка бота: " + err[:300])
+                except Exception:
+                    pass
+    except Exception as e:
+        print("Не удалось отправить ошибку админам:", repr(e))
     return True
 
 
@@ -358,6 +378,83 @@ async def card_skip(cb: CallbackQuery):
     await card_next(cb.message, cb.from_user, None)
 
 
+@dp.message(F.text == VIDEO_BTN)
+async def video_start(m: Message):
+    rows = db.execute("select id, title from tracks where file_id is not null order by id desc limit 12").fetchall()
+    if not rows:
+        await m.answer("Пока нет треков, к которым можно добавить видео.")
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t[:40], callback_data=f"vt:{i}")] for i, t in rows])
+    await m.answer("🎬 <b>К какому треку лирик-видео?</b>\nВыбери из последних 12 👇", parse_mode="HTML", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("vt:"))
+async def video_pick(cb: CallbackQuery):
+    db.execute("insert or replace into vstate values(?, ?)", (cb.from_user.id, int(cb.data[3:])))
+    db.commit()
+    await cb.answer()
+    await cb.message.answer("📹 Теперь отправь видео. ⚠️ Максимальный размер: 20 МБ (вертикальное смотрится лучше всего).")
+
+
+@dp.message(F.video | F.document.mime_type.startswith("video/"))
+async def video_in(m: Message):
+    r = db.execute("select track_id from vstate where user_id=?", (m.from_user.id,)).fetchone()
+    if not r:
+        await m.answer("Сначала нажми «🎬 Лирик-видео» и выбери трек.")
+        return
+    f = m.video or m.document
+    if (f.file_size or 0) > 20 * 1024 * 1024:
+        await m.answer("⚠️ Видео больше 20 МБ. Сожми его и отправь снова.")
+        return
+    db.execute("insert or ignore into artists(user_id, name, tg) values(?, ?, ?)",
+               (m.from_user.id, m.from_user.full_name, m.from_user.username or ""))
+    db.execute("insert into vids(track_id, author_id, file_id, created) values(?, ?, ?, ?)",
+               (r[0], m.from_user.id, f.file_id, int(time.time())))
+    db.execute("delete from vstate where user_id=?", (m.from_user.id,))
+    db.commit()
+    await m.answer("✅ <b>Видео добавлено!</b> Его смогут смотреть и оценивать во вкладке «Видео» в приложении.",
+                   parse_mode="HTML", reply_markup=main_kb)
+
+
+async def media(req):
+    kind, mid = req.match_info["kind"], int(req.match_info["id"])
+    if kind not in ("audio", "video"):
+        return web.Response(status=404)
+    r = db.execute("select file_id from tracks where id=?" if kind == "audio" else "select file_id from vids where id=?",
+                   (mid,)).fetchone()
+    if not r or not r[0]:
+        return web.Response(status=404)
+    path = os.path.join(DATA_DIR, "cache", f"{kind}{mid}." + ("mp3" if kind == "audio" else "mp4"))
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            await bot.download(r[0], destination=path + ".part")
+            os.replace(path + ".part", path)
+        except Exception as e:
+            print("Не удалось загрузить файл:", repr(e))
+            return web.Response(status=404)
+    return web.FileResponse(path, headers={"Cache-Control": "public, max-age=86400"})
+
+
+async def api_vrate(req):
+    u = user_from_init(req.headers.get("X-Init-Data", ""))
+    if not u:
+        return err("Открой приложение из Telegram", 401)
+    b = await req.json()
+    vid, score = int(b.get("vid", 0)), int(b.get("score", 0))
+    row = db.execute("select author_id from vids where id=?", (vid,)).fetchone()
+    if not row:
+        return err("Видео не найдено", 404)
+    if row[0] == u["id"]:
+        return err("Свои видео оценивать нельзя", 403)
+    if not 1 <= score <= 10:
+        return err("Оценка должна быть от 1 до 10", 400)
+    db.execute("insert or replace into vvotes values(?, ?, ?)", (vid, u["id"], score))
+    db.commit()
+    avg, n = db.execute("select avg(score), count(*) from vvotes where vid=?", (vid,)).fetchone()
+    return web.json_response({"avg": round(avg, 2), "n": n})
+
+
 async def photo_route(req):
     r = db.execute("select photo from artists where user_id=? and card=1", (int(req.match_info["uid"]),)).fetchone()
     if not r or not r[0]:
@@ -387,16 +484,21 @@ async def api_bootstrap(req):
     u = user_from_init(req.headers.get("X-Init-Data", ""))
     if not u:
         return err("Открой приложение из Telegram", 401)
-    tracks = [{"id": r[0], "title": r[1], "aid": r[2], "d": r[3] or 0, "avg": round(r[4] or 0, 2), "n": r[5]}
+    tracks = [{"id": r[0], "title": r[1], "aid": r[2], "d": r[3] or 0, "avg": round(r[4] or 0, 2), "n": r[5], "has": bool(r[6])}
               for r in db.execute("""select t.id, t.title, t.author_id, t.created,
-                (select avg(score) from votes where track_id=t.id), (select count(*) from votes where track_id=t.id)
+                (select avg(score) from votes where track_id=t.id), (select count(*) from votes where track_id=t.id), t.file_id is not null
                 from tracks t join artists a on a.user_id=t.author_id order by t.id desc limit 300""")]
     keys = ("id", "name", "tg", "bio", "tgk", "sc", "tiktok", "ym", "spotify", "vk", "ig")
     artists = [{**{k: (v or "") for k, v in zip(keys, r)}, "ph": bool(r[11]), "card": bool(r[12])}
                for r in db.execute("select user_id, name, tg, bio, tgk, sc, tiktok, ym, spotify, vk, ig, photo, card from artists")]
     pl = [r[0] for r in db.execute("select track_id from playlist where user_id=?", (u["id"],))]
     votes = {str(a): b for a, b in db.execute("select track_id, score from votes where user_id=?", (u["id"],))}
-    return web.json_response({"me": {"aid": u["id"]}, "tracks": tracks, "artists": artists, "playlist": pl, "votes": votes})
+    videos = [{"id": r[0], "tid": r[1], "aid": r[2], "avg": round(r[3] or 0, 2), "n": r[4]}
+              for r in db.execute("""select v.id, v.track_id, v.author_id, (select avg(score) from vvotes where vid=v.id),
+                (select count(*) from vvotes where vid=v.id) from vids v order by v.id desc limit 100""")]
+    vv = {str(a): b for a, b in db.execute("select vid, score from vvotes where user_id=?", (u["id"],))}
+    return web.json_response({"me": {"aid": u["id"]}, "tracks": tracks, "artists": artists, "playlist": pl,
+                              "votes": votes, "videos": videos, "vv": vv})
 
 
 async def api_rate(req):
@@ -447,7 +549,7 @@ async def index(req):
 
 async def main():
     app = web.Application()
-    app.add_routes([web.get("/", index), web.get("/photo/{uid}", photo_route), web.get("/api/bootstrap", api_bootstrap),
+    app.add_routes([web.get("/", index), web.get("/photo/{uid}", photo_route), web.get("/media/{kind}/{id}", media), web.post("/api/vrate", api_vrate), web.get("/api/bootstrap", api_bootstrap),
                     web.post("/api/rate", api_rate), web.post("/api/playlist", api_playlist)])
     runner = web.AppRunner(app)
     await runner.setup()
