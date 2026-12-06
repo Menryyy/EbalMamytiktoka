@@ -21,7 +21,9 @@ CHANNEL_URL = "https://t.me/new_zvuk"
 PARTNER_URL = "https://t.me/Twixiwice"
 APP_LINK = os.environ.get("MINIAPP_LINK", "https://t.me/newzvuk_bot/app")
 
-db = sqlite3.connect("bot.db", check_same_thread=False)
+DATA_DIR = os.environ.get("DATA_DIR", ".")
+os.makedirs(DATA_DIR, exist_ok=True)
+db = sqlite3.connect(os.path.join(DATA_DIR, "bot.db"), check_same_thread=False)
 db.execute("create table if not exists tracks(id integer primary key autoincrement, author text, title text)")
 db.execute("create table if not exists votes(track_id int, user_id int, score int, primary key(track_id, user_id))")
 db.execute("create table if not exists playlist(user_id int, track_id int, primary key(user_id, track_id))")
@@ -280,12 +282,8 @@ skip_card_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=
 
 
 async def card_ask(msg, uid):
-    text = CARD_STEPS[card_state[uid]["i"]][1]
-    try:
-        await msg.answer(text, parse_mode="HTML", reply_markup=skip_card_kb)
-    except Exception as e:
-        print("Ошибка вопроса карточки:", repr(e))
-        await msg.answer(re.sub(r"<.*?>", "", text), reply_markup=skip_card_kb)
+    text = re.sub(r"<.*?>", "", CARD_STEPS[card_state[uid]["i"]][1])
+    await msg.answer(text, reply_markup=skip_card_kb)
 
 
 async def card_next(msg, user, value=None):
@@ -322,6 +320,13 @@ async def card_next(msg, user, value=None):
 @dp.errors()
 async def on_error(event):
     print("Ошибка в обработчике:", repr(event.exception))
+    upd = event.update
+    target = upd.message or (upd.callback_query.message if upd.callback_query else None)
+    if target:
+        try:
+            await target.answer("⚠️ Ошибка: " + repr(event.exception)[:300])
+        except Exception:
+            pass
     return True
 
 
